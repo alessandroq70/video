@@ -33,7 +33,12 @@ grazie a **[ffmpeg.wasm](https://ffmpegwasm.netlify.app/)**.
   - se hanno **formati o risoluzioni diversi**, vengono riconvertiti in un MP4
     standard (H.264/AAC), adattando le dimensioni a un formato comune e
     aggiungendo una traccia audio silenziosa dove manca.
-- **Barra di avanzamento** con percentuale durante l'elaborazione.
+- **Avanzamento dettagliato** durante l'elaborazione: passaggi (motore, caricamento,
+  analisi, elaborazione, anteprima), barra con percentuale, minuti di video già
+  elaborati, **tempo rimanente stimato** e orario di fine previsto, tempo trascorso.
+  La percentuale appare anche nel titolo della scheda del browser (con "✓ Pronto"
+  a fine lavoro), e "Dettagli tecnici" mostra in diretta i messaggi del motore video.
+  Se provi a chiudere la scheda durante un'elaborazione, il browser chiede conferma.
 - **Anteprima del risultato** direttamente nella pagina: guarda il video unito
   prima di decidere se salvarlo o scartarlo.
 - **Nome del file personalizzabile** al salvataggio, con dialogo
