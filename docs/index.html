@@ -234,6 +234,20 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
 }
 @keyframes job-pulse { 50% { opacity: 0.25; } }
 
+.job-cancel {
+  flex: 0 0 auto;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--danger);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.job-cancel:hover:not(:disabled) { background: var(--control-bg); }
+.job-cancel:disabled { opacity: 0.5; cursor: default; }
+
 .job-time {
   margin: 8px 0 0;
   font-size: 0.85rem;
@@ -540,6 +554,7 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
       <div class="progress-row">
         <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
         <span id="progress-label" class="progress-label"></span>
+        <button type="button" id="job-cancel" class="job-cancel">✕ Annulla</button>
       </div>
       <p id="job-time" class="job-time"></p>
       <details id="job-details" class="job-details">
@@ -625,6 +640,10 @@ let ffmpeg = null;      // lazily created FFmpeg instance
 let logBuffer = [];     // captured ffmpeg log lines for the current command
 let job = null;         // the running merge/extraction shown in the job panel
 let jobTimer = null;    // ticks the elapsed-time / ETA line once a second
+let cancelRequested = false; // the user pressed "Annulla" on the running job
+let engineLoading = null;    // FFmpeg instance still loading (can be cancelled)
+let engineAbort = null;      // aborts the engine download
+let engineURLs = null;       // engine files already downloaded (blob URLs)
 let resultBlob = null;  // finished video waiting in the preview
 let resultUrl = null;   // object URL backing the preview player
 let dragIndex = null;   // index being dragged for list reordering
@@ -643,6 +662,7 @@ const jobEl = document.getElementById("job");
 const jobStepsEl = document.getElementById("job-steps");
 const progressBar = document.getElementById("progress-bar");
 const progressLabel = document.getElementById("progress-label");
+const jobCancelBtn = document.getElementById("job-cancel");
 const jobTimeEl = document.getElementById("job-time");
 const jobStatsEl = document.getElementById("job-stats");
 const jobLogEl = document.getElementById("job-log");
@@ -738,6 +758,8 @@ function jobStart() {
     log: [],       // last engine output lines
   };
   jobStepsEl.innerHTML = JOB_STEPS.map((s) => `<li>${s.label}</li>`).join("");
+  cancelRequested = false;
+  jobCancelBtn.disabled = false;
   jobEl.hidden = false;
   clearInterval(jobTimer);
   jobTimer = setInterval(renderJob, 1000);
@@ -867,18 +889,45 @@ function renderJob() {
 function jobEnd(outcome) {
   clearInterval(jobTimer);
   jobTimer = null;
+  cancelRequested = false;
   const took = job ? (performance.now() - job.startedAt) / 1000 : 0;
   job = null;
   jobEl.hidden = true;
   progressBar.style.width = "0%";
   progressLabel.textContent = "";
-  if (document.hidden) {
+  if (document.hidden && outcome !== "cancelled") {
     document.title = (outcome === "done" ? "✓ Pronto" : "⚠ Errore") + ` · ${APP_TITLE}`;
   } else {
     document.title = BASE_TITLE;
   }
   return took;
 }
+
+// "Annulla": the only way to stop ffmpeg.wasm mid-command is to terminate its
+// worker. Every pending call then fails, the job's catch sees cancelRequested,
+// and the engine is reloaded (from the already-downloaded files) next time.
+// Terminating also frees the memory taken by the videos copied into it.
+function stopEngine() {
+  const instances = [ffmpeg, engineLoading].filter(Boolean);
+  ffmpeg = null;
+  engineLoading = null;
+  if (engineAbort) engineAbort.abort();
+  instances.forEach((inst) => { try { inst.terminate(); } catch (_) {} });
+}
+
+function throwIfCancelled() {
+  if (cancelRequested) throw new Error("annullato.");
+}
+
+jobCancelBtn.addEventListener("click", () => {
+  if (!job || cancelRequested) return;
+  if (!window.confirm("Vuoi annullare l'elaborazione? Il lavoro fatto finora andrà perso.")) return;
+  if (!job) return; // finished while the question was open
+  cancelRequested = true;
+  jobCancelBtn.disabled = true;
+  setStatus("Annullamento in corso…", "busy");
+  stopEngine();
+});
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !job) document.title = BASE_TITLE;
@@ -1342,8 +1391,8 @@ cutConfirmBtn.addEventListener("click", async () => {
 const WASM_BYTES = 32129114;
 
 // Like toBlobURL, but reports the bytes received while downloading.
-async function blobURLWithProgress(url, mime, onBytes) {
-  const res = await fetch(url);
+async function blobURLWithProgress(url, mime, onBytes, signal) {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`download del motore video non riuscito (${res.status}).`);
   const chunks = [];
   if (res.body && res.body.getReader) {
@@ -1366,6 +1415,7 @@ async function ensureFFmpeg() {
   if (ffmpeg) return ffmpeg;
   setStatus("Preparazione del motore video…", "busy");
   const instance = new FFmpeg();
+  engineLoading = instance;
   // Registered once here (not per job) so listeners don't pile up. Progress
   // is read from ffmpeg's own stats lines (see jobLogLine), not from the
   // "progress" event: that one measures against the first input's length
@@ -1377,20 +1427,33 @@ async function ensureFFmpeg() {
   });
   // Tutto caricato come blob di pari-origine: da CDN un Worker cross-origin
   // verrebbe bloccato, mentre un worker-blob può importare il core-blob (ESM).
-  const classWorkerURL = await toBlobURL(WORKER_URL, "text/javascript");
-  const coreURL = await toBlobURL(`${CORE_BASE}/ffmpeg-core.js`, "text/javascript");
-  const totalMB = Math.round(WASM_BYTES / 1e6);
-  let shownMB = -1;
-  const wasmURL = await blobURLWithProgress(`${CORE_BASE}/ffmpeg-core.wasm`, "application/wasm", (bytes) => {
-    const mb = Math.min(Math.floor(bytes / 1e6), totalMB);
-    if (mb === shownMB) return;
-    shownMB = mb;
-    const text = `Download ${mb} di ${totalMB} MB (solo al primo avvio)`;
-    setStatus(`Preparazione del motore video… ${text}`, "busy");
-    jobProgress(bytes / WASM_BYTES, text);
-  });
+  // The blob URLs are kept, so a restart after "Annulla" needs no download.
+  if (!engineURLs) {
+    const classWorkerURL = await toBlobURL(WORKER_URL, "text/javascript");
+    const coreURL = await toBlobURL(`${CORE_BASE}/ffmpeg-core.js`, "text/javascript");
+    throwIfCancelled();
+    const totalMB = Math.round(WASM_BYTES / 1e6);
+    let shownMB = -1;
+    engineAbort = new AbortController();
+    try {
+      const wasmURL = await blobURLWithProgress(`${CORE_BASE}/ffmpeg-core.wasm`, "application/wasm", (bytes) => {
+        const mb = Math.min(Math.floor(bytes / 1e6), totalMB);
+        if (mb === shownMB) return;
+        shownMB = mb;
+        const text = `Download ${mb} di ${totalMB} MB (solo al primo avvio)`;
+        setStatus(`Preparazione del motore video… ${text}`, "busy");
+        jobProgress(bytes / WASM_BYTES, text);
+      }, engineAbort.signal);
+      engineURLs = { classWorkerURL, coreURL, wasmURL };
+    } finally {
+      engineAbort = null;
+    }
+  }
+  throwIfCancelled();
   setStatus("Avvio del motore video…", "busy");
-  await instance.load({ classWorkerURL, coreURL, wasmURL });
+  await instance.load(engineURLs);
+  throwIfCancelled();
+  engineLoading = null;
   ffmpeg = instance;
   return ffmpeg;
 }
@@ -1411,10 +1474,23 @@ async function probe(name) {
   const duration = durM
     ? (+durM[1]) * 3600 + (+durM[2]) * 60 + parseFloat(durM[3])
     : 0;
+  // Non-square pixels (e.g. 16:9 DVD stored as 720x576, "SAR 64:45").
+  const sarM = /SAR (\d+):(\d+)/.exec(vLine);
+  const sar = sarM && +sarM[1] > 0 && +sarM[2] > 0 ? (+sarM[1]) / (+sarM[2]) : 1;
+  // Phone videos are often stored sideways plus a "rotate 90°" flag, which
+  // ffmpeg applies automatically when re-encoding.
+  const rotM = /rotation of (-?[\d.]+) degrees/.exec(text);
+  const rotation = rotM ? Math.round(parseFloat(rotM[1])) : 0;
+
+  const width = parseInt(size[1], 10);
+  const height = parseInt(size[2], 10);
+  // Size as it's actually shown: pixel shape applied, then the rotation.
+  let dispW = Math.round(width * sar);
+  let dispH = height;
+  if (Math.abs(rotation) % 180 === 90) [dispW, dispH] = [dispH, dispW];
 
   return {
-    width: parseInt(size[1], 10),
-    height: parseInt(size[2], 10),
+    width, height, sar, rotation, dispW, dispH,
     fps: fpsM ? parseFloat(fpsM[1]) : 30,
     vcodec: codecM ? codecM[1] : "unknown",
     duration,
@@ -1434,10 +1510,13 @@ async function fileExists(name) {
 // Fast, lossless: works only when all inputs share codec/resolution/fps/audio.
 async function tryFastConcat(infos, names, out) {
   const first = infos[0];
+  // A plain copy keeps only the first file's rotation and pixel shape, so
+  // those must match too (or a phone clip would come out sideways).
   const uniform = infos.every((i) =>
     i.width === first.width && i.height === first.height &&
     i.vcodec === first.vcodec && i.hasAudio === first.hasAudio &&
-    Math.abs(i.fps - first.fps) < 0.01
+    Math.abs(i.fps - first.fps) < 0.01 &&
+    i.rotation === first.rotation && Math.abs(i.sar - first.sar) < 0.001
   );
   if (!uniform) return false;
 
@@ -1452,17 +1531,39 @@ async function tryFastConcat(infos, names, out) {
 }
 
 // Robust: normalise every clip to a common canvas and re-encode.
-// `segs` = [{ name, width, height, fps, hasAudio, duration, start, trimmed }]:
+// `segs` = [{ name, width, height, dispW, dispH, sar, fps, hasAudio, duration,
+// start, trimmed }]:
 // one entry per (possibly trimmed) slice, in output order. Slices of the same
 // source file reuse the same `name` (each gets its own ffmpeg input).
 // `cover` (optional) = { name, duration }: a still image shown at the start.
 // `effects` (optional) = { transition: { type, duration } | null, fadeEdges }:
 // an xfade/acrossfade between consecutive segments, and a fade from/to black
 // at the very start and end. Returns the transition length actually used.
+// Output frame: the first video's shape (landscape, portrait, 4:3…), large
+// enough to show every video at its own resolution, but with no more pixels
+// than the largest video has (a portrait clip in a 16:9 film must not blow
+// it up to 3413x1920). Other shapes get black bars, never stretched.
+function outputCanvas(segs) {
+  const aspect = segs[0].dispW / segs[0].dispH;
+  let h = 0;
+  for (const s of segs) {
+    h = Math.max(h, s.dispW / s.dispH > aspect ? s.dispW / aspect : s.dispH);
+  }
+  let w = h * aspect;
+  const maxArea = Math.max(...segs.map((s) => s.dispW * s.dispH));
+  if (w * h > maxArea) {
+    const k = Math.sqrt(maxArea / (w * h));
+    w *= k;
+    h *= k;
+  }
+  return { w: even(Math.round(w)), h: even(Math.round(h)) };
+}
+
 async function reencodeConcat(segs, out, cover, effects = {}) {
-  const canvasW = even(Math.max(...segs.map((s) => s.width)));
-  const canvasH = even(Math.max(...segs.map((s) => s.height)));
-  const fps = Math.round(Math.max(...segs.map((s) => s.fps))) || 30;
+  const { w: canvasW, h: canvasH } = outputCanvas(segs);
+  // Frame rate of the first video too (kept within 24–60): a single 60 fps
+  // clip no longer doubles the work for the whole film.
+  const fps = Math.min(60, Math.max(24, Math.round(segs[0].fps) || 30));
 
   const args = ["-y"];
   // Build the ordered list of segments (cover first, if any), each tracking
@@ -1479,7 +1580,7 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
     // Input-side seeking: fast, and frame-accurate when re-encoding.
     if (seg.trimmed) args.push("-ss", seg.start.toFixed(3), "-t", seg.duration.toFixed(3));
     args.push("-i", seg.name);
-    segments.push({ vIndex: inputIndex++, hasAudio: seg.hasAudio, duration: seg.duration });
+    segments.push({ vIndex: inputIndex++, hasAudio: seg.hasAudio, duration: seg.duration, sar: seg.sar });
   });
 
   // Add a finite silent-audio input for every segment without audio.
@@ -1512,7 +1613,10 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
   const filters = [];
   segments.forEach((seg, idx) => {
     const d = seg.duration.toFixed(3);
-    let v = `[${seg.vIndex}:v]scale=${canvasW}:${canvasH}:force_original_aspect_ratio=decrease,` +
+    // Non-square pixels are first resampled to square ones, otherwise the
+    // fit below would squeeze a 16:9 DVD into 5:4.
+    const square = seg.sar && Math.abs(seg.sar - 1) > 0.001 ? "scale=w=trunc(iw*sar/2)*2:h=ih,setsar=1," : "";
+    let v = `[${seg.vIndex}:v]${square}scale=${canvasW}:${canvasH}:force_original_aspect_ratio=decrease,` +
       `pad=${canvasW}:${canvasH}:-1:-1:color=black,setsar=1,fps=${fps},format=yuv420p`;
     let a = `[${seg.aIndex}:a]aformat=sample_rates=44100:channel_layouts=stereo`;
     if (exact) {
@@ -1692,6 +1796,11 @@ async function savePart(index) {
     showPreview(blob, suggestedPartName(item));
     setStatus(`✓ Parte pronta in ${formatDuration(took) || "0:01"} (${formatSize(blob.size)}): guarda l'anteprima e salva.`, "success");
   } catch (err) {
+    if (cancelRequested) {
+      jobEnd("cancelled");
+      setStatus("Estrazione annullata.", "");
+      return;
+    }
     jobEnd("error");
     console.error(err);
     setStatus("Errore durante l'estrazione: " + (err && err.message ? err.message : "riprova."), "error");
@@ -1705,6 +1814,7 @@ async function savePart(index) {
 // --- Merge orchestration ---------------------------------------------------
 
 async function cleanupFS(names, extra) {
+  if (!ffmpeg) return; // engine stopped by "Annulla": its memory is already gone
   for (const n of [...names, ...extra]) {
     try { await ffmpeg.deleteFile(n); } catch (_) {}
   }
@@ -1774,6 +1884,7 @@ mergeBtn.addEventListener("click", async () => {
       return {
         name: fileNames.get(it.file),
         width: info.width, height: info.height, fps: info.fps,
+        dispW: info.dispW, dispH: info.dispH, sar: info.sar,
         hasAudio: info.hasAudio,
         duration: Math.max(end - start, 0.05),
         start,
@@ -1813,6 +1924,11 @@ mergeBtn.addEventListener("click", async () => {
     setStatus(`✓ Video pronto in ${formatDuration(took) || "0:01"} (${formatSize(blob.size)}): ` +
       `guarda l'anteprima e salva.${note}`, "success");
   } catch (err) {
+    if (cancelRequested) {
+      jobEnd("cancelled");
+      setStatus("Unione annullata.", "");
+      return;
+    }
     jobEnd("error");
     console.error(err);
     setStatus("Errore durante l'unione: " + (err && err.message ? err.message : "riprova con video più piccoli."), "error");
