@@ -248,7 +248,8 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
   text-align: center;
 }
 
-.cover-row {
+.cover-row,
+.effects-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -258,6 +259,29 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
   border: 1px dashed var(--border);
   border-radius: 10px;
 }
+
+.effects-row label { font-size: 0.85rem; color: var(--text); }
+
+.effects-row select {
+  flex: 1 1 160px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.9rem;
+  background: var(--card-bg);
+  color: var(--text);
+}
+
+.effects-row .check-label {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.dur-label input:disabled { opacity: 0.45; }
 
 .btn-cover {
   flex: 0 0 auto;
@@ -290,6 +314,16 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
   font-size: 0.9rem;
   background: var(--card-bg);
   color: var(--text);
+}
+
+/* Phones: five row buttons leave no room for the file name, so they wrap
+   onto a second line, right-aligned under the name. */
+@media (max-width: 520px) {
+  body { padding: 16px; }
+  .card { padding: 20px; }
+  .file-item { flex-wrap: wrap; row-gap: 4px; }
+  .file-info { flex-basis: calc(100% - 104px); }
+  .file-item .icon-btn[data-act="up"] { margin-left: auto; }
 }
 
 .preview { margin-top: 20px; }
@@ -432,6 +466,23 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
       <label class="dur-label">Durata <input type="number" id="cover-dur" value="3" min="1" max="60" step="1" /> s</label>
     </div>
 
+    <div class="effects-row">
+      <label for="transition-type">🎞️ Transizione</label>
+      <select id="transition-type">
+        <option value="none">Nessuna (taglio netto)</option>
+        <option value="fade">Dissolvenza incrociata</option>
+        <option value="fadeblack">Dissolvenza al nero</option>
+        <option value="fadewhite">Dissolvenza al bianco</option>
+        <option value="smoothleft">Scorrimento morbido</option>
+        <option value="slideleft">Scorrimento</option>
+        <option value="wipeleft">Tendina</option>
+        <option value="circleopen">Cerchio che si apre</option>
+        <option value="zoomin">Zoom</option>
+      </select>
+      <label class="dur-label">Durata <input type="number" id="transition-dur" value="1" min="0.2" max="3" step="0.1" disabled /> s</label>
+      <label class="check-label"><input type="checkbox" id="fade-edges" /> Apri dal nero e chiudi al nero (inizio e fine del filmato)</label>
+    </div>
+
     <div class="progress-row" id="progress-wrap" hidden>
       <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
       <span id="progress-label" class="progress-label"></span>
@@ -534,6 +585,9 @@ const coverBtn = document.getElementById("cover-btn");
 const coverNameEl = document.getElementById("cover-name");
 const coverRemoveBtn = document.getElementById("cover-remove");
 const coverDurInput = document.getElementById("cover-dur");
+const transitionTypeInput = document.getElementById("transition-type");
+const transitionDurInput = document.getElementById("transition-dur");
+const fadeEdgesInput = document.getElementById("fade-edges");
 const previewEl = document.getElementById("preview");
 const previewVideo = document.getElementById("preview-video");
 const outNameInput = document.getElementById("out-name");
@@ -854,6 +908,23 @@ function coverDuration() {
   return Math.max(1, Math.min(60, d));
 }
 
+// --- Transitions and opening/closing fade ------------------------------------
+
+transitionTypeInput.addEventListener("change", () => {
+  transitionDurInput.disabled = transitionTypeInput.value === "none";
+});
+
+function currentEffects() {
+  const type = transitionTypeInput.value;
+  let d = parseFloat(transitionDurInput.value);
+  if (!isFinite(d) || d <= 0) d = 1;
+  d = Math.max(0.2, Math.min(3, d));
+  return {
+    transition: type === "none" ? null : { type, duration: d },
+    fadeEdges: fadeEdgesInput.checked,
+  };
+}
+
 // --- Cut dialog: split one item into two slices ------------------------------
 
 function setCutHint(message, isError) {
@@ -1096,7 +1167,10 @@ async function tryFastConcat(infos, names, out) {
 // one entry per (possibly trimmed) slice, in output order. Slices of the same
 // source file reuse the same `name` (each gets its own ffmpeg input).
 // `cover` (optional) = { name, duration }: a still image shown at the start.
-async function reencodeConcat(segs, out, cover) {
+// `effects` (optional) = { transition: { type, duration } | null, fadeEdges }:
+// an xfade/acrossfade between consecutive segments, and a fade from/to black
+// at the very start and end. Returns the transition length actually used.
+async function reencodeConcat(segs, out, cover, effects = {}) {
   const canvasW = even(Math.max(...segs.map((s) => s.width)));
   const canvasH = even(Math.max(...segs.map((s) => s.height)));
   const fps = Math.round(Math.max(...segs.map((s) => s.fps))) || 30;
@@ -1131,23 +1205,70 @@ async function reencodeConcat(segs, out, cover) {
     }
   });
 
+  const transition = effects.transition || null;
+  const fadeEdges = !!effects.fadeEdges;
+
+  // A transition overlaps the end of one segment with the start of the next.
+  // Keep it under half the shortest segment so two transitions never overlap.
+  let T = 0;
+  if (transition && segments.length > 1) {
+    const shortest = Math.min(...segments.map((s) => s.duration));
+    T = Math.min(transition.duration, shortest * 0.45);
+    if (T < 0.1) T = 0;
+  }
+  // xfade offsets and the final fade-out are computed from the nominal
+  // durations, so each segment must last exactly that long.
+  const exact = T > 0 || fadeEdges;
+
   const filters = [];
-  const pads = [];
   segments.forEach((seg, idx) => {
-    filters.push(
-      `[${seg.vIndex}:v]scale=${canvasW}:${canvasH}:force_original_aspect_ratio=decrease,` +
-      `pad=${canvasW}:${canvasH}:-1:-1:color=black,setsar=1,fps=${fps},format=yuv420p[v${idx}]`
-    );
-    filters.push(`[${seg.aIndex}:a]aformat=sample_rates=44100:channel_layouts=stereo[a${idx}]`);
-    pads.push(`[v${idx}][a${idx}]`);
+    const d = seg.duration.toFixed(3);
+    let v = `[${seg.vIndex}:v]scale=${canvasW}:${canvasH}:force_original_aspect_ratio=decrease,` +
+      `pad=${canvasW}:${canvasH}:-1:-1:color=black,setsar=1,fps=${fps},format=yuv420p`;
+    let a = `[${seg.aIndex}:a]aformat=sample_rates=44100:channel_layouts=stereo`;
+    if (exact) {
+      // Pad a stream that ends early (repeat last frame / silence), then cut.
+      v += `,tpad=stop_mode=clone:stop_duration=1,trim=duration=${d},setpts=PTS-STARTPTS`;
+      a += `,apad=whole_dur=${d},atrim=duration=${d},asetpts=PTS-STARTPTS`;
+    }
+    filters.push(`${v}[v${idx}]`);
+    filters.push(`${a}[a${idx}]`);
   });
 
-  const filterComplex =
-    filters.join(";") + ";" + pads.join("") + `concat=n=${segments.length}:v=1:a=1[outv][outa]`;
+  let vOut, aOut, total;
+  if (T > 0) {
+    let vPrev = "v0", aPrev = "a0";
+    total = segments[0].duration;
+    for (let k = 1; k < segments.length; k++) {
+      const offset = (total - T).toFixed(3);
+      filters.push(`[${vPrev}][v${k}]xfade=transition=${transition.type}:duration=${T.toFixed(3)}:offset=${offset}[vx${k}]`);
+      filters.push(`[${aPrev}][a${k}]acrossfade=d=${T.toFixed(3)}:c1=tri:c2=tri[ax${k}]`);
+      vPrev = `vx${k}`;
+      aPrev = `ax${k}`;
+      total += segments[k].duration - T;
+    }
+    vOut = vPrev;
+    aOut = aPrev;
+  } else {
+    const pads = segments.map((_, idx) => `[v${idx}][a${idx}]`).join("");
+    filters.push(`${pads}concat=n=${segments.length}:v=1:a=1[cv][ca]`);
+    vOut = "cv";
+    aOut = "ca";
+    total = segments.reduce((sum, seg) => sum + seg.duration, 0);
+  }
+
+  if (fadeEdges) {
+    const F = Math.min(1, total / 4);
+    const outStart = Math.max(total - F, 0).toFixed(3);
+    filters.push(`[${vOut}]fade=t=in:st=0:d=${F.toFixed(3)},fade=t=out:st=${outStart}:d=${F.toFixed(3)}[fv]`);
+    filters.push(`[${aOut}]afade=t=in:st=0:d=${F.toFixed(3)},afade=t=out:st=${outStart}:d=${F.toFixed(3)}[fa]`);
+    vOut = "fv";
+    aOut = "fa";
+  }
 
   args.push(
-    "-filter_complex", filterComplex,
-    "-map", "[outv]", "-map", "[outa]",
+    "-filter_complex", filters.join(";"),
+    "-map", `[${vOut}]`, "-map", `[${aOut}]`,
     "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
     "-c:a", "aac", "-b:a", "192k",
     "-movflags", "+faststart", out
@@ -1157,6 +1278,7 @@ async function reencodeConcat(segs, out, cover) {
   if (!(await fileExists(out))) {
     throw new Error("FFmpeg non è riuscito a unire i video.");
   }
+  return T;
 }
 
 // --- Result preview + save ---------------------------------------------------
@@ -1355,18 +1477,21 @@ mergeBtn.addEventListener("click", async () => {
       };
     });
     const anyTrim = segs.some((s) => s.trimmed);
+    const effects = currentEffects();
+    const wantsEffects = !!effects.transition || effects.fadeEdges;
 
     setStatus("Unione in corso… può richiedere qualche minuto.", "busy");
     progressActive = true;
-    if (coverName || anyTrim) {
-      // Covers and cuts always need the re-encode path.
-      await reencodeConcat(segs, "out.mp4",
-        coverName ? { name: coverName, duration: coverDuration() } : null);
+    let usedTransition = 0;
+    if (coverName || anyTrim || wantsEffects) {
+      // Covers, cuts, transitions and fades all need the re-encode path.
+      usedTransition = await reencodeConcat(segs, "out.mp4",
+        coverName ? { name: coverName, duration: coverDuration() } : null, effects);
     } else {
       const infos = items.map((it) => fileInfos.get(it.file));
       const names = items.map((it) => fileNames.get(it.file));
       const fast = await tryFastConcat(infos, names, "out.mp4");
-      if (!fast) await reencodeConcat(segs, "out.mp4", null);
+      if (!fast) await reencodeConcat(segs, "out.mp4", null, effects);
     }
     progressActive = false;
 
@@ -1375,7 +1500,13 @@ mergeBtn.addEventListener("click", async () => {
 
     setProgress(null);
     showPreview(blob, "video-unito");
-    setStatus(`✓ Video pronto (${formatSize(blob.size)}): guarda l'anteprima e salva.`, "success");
+    let note = "";
+    if (effects.transition && usedTransition === 0) {
+      note = " Transizioni non applicate: alcuni spezzoni sono troppo corti.";
+    } else if (effects.transition && usedTransition < effects.transition.duration - 0.05) {
+      note = ` Transizioni accorciate a ${usedTransition.toFixed(1).replace(".", ",")} s per lo spezzone più corto.`;
+    }
+    setStatus(`✓ Video pronto (${formatSize(blob.size)}): guarda l'anteprima e salva.${note}`, "success");
   } catch (err) {
     progressActive = false;
     console.error(err);

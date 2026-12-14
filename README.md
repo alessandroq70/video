@@ -21,6 +21,12 @@ grazie a **[ffmpeg.wasm](https://ffmpegwasm.netlify.app/)**.
   **salvata da sola** col pulsante 💾.
 - **Copertina** opzionale: un'immagine mostrata per N secondi all'inizio del
   video finale.
+- **Transizioni** tra un clip e l'altro (copertina compresa): dissolvenza
+  incrociata, dissolvenza al nero o al bianco, scorrimento, tendina, cerchio,
+  zoom — con durata regolabile; l'audio sfuma insieme al video. Se un clip è
+  troppo corto, la transizione viene accorciata automaticamente.
+- **Apertura e chiusura dal nero**: il filmato parte dal nero e finisce al
+  nero, con audio in dissolvenza — l'effetto classico da proiezione.
 - **Unione intelligente:**
   - se i video hanno **stesso formato/risoluzione** vengono uniti senza
     riconversione (veloce e senza perdita di qualità);
@@ -53,7 +59,8 @@ ffmpeg.wasm.
 Poi:
 1. Clicca sull'area tratteggiata (o trascina i video) per aggiungere i file.
 2. Riordina i file trascinandoli (o con le frecce ▲ ▼); taglia i video con ✂️
-   se serve; aggiungi una copertina se vuoi.
+   se serve; aggiungi una copertina, scegli una transizione e, se vuoi,
+   l'apertura e chiusura dal nero.
 3. Clicca **"Unisci"**, guarda l'anteprima del risultato, scegli il nome del
    file e premi **"Salva"** — oppure salva una singola parte con 💾.
 
