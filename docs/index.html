@@ -861,6 +861,30 @@ function setCutHint(message, isError) {
   cutHintEl.className = "cut-hint" + (isError ? " error" : "");
 }
 
+// Record a file's real length (from the browser or from ffmpeg) on every item
+// cut from it, so the list and the cut dialog can show and validate lengths.
+function applyFileDuration(file, fileDur) {
+  if (!(fileDur > 0)) return;
+  for (const it of items) {
+    if (it.file !== file) continue;
+    it.fileDur = fileDur;
+    const end = it.end !== null ? Math.min(it.end, fileDur) : fileDur;
+    it.duration = Math.max(end - it.start, 0);
+  }
+}
+
+// Length of a file the browser can't read itself (e.g. AVI), via ffmpeg.
+async function probeFileDuration(file) {
+  await ensureFFmpeg();
+  const name = `probe.${extOf(file.name)}`;
+  await ffmpeg.writeFile(name, await fetchFile(file));
+  try {
+    return (await probe(name)).duration;
+  } finally {
+    try { await ffmpeg.deleteFile(name); } catch (_) {}
+  }
+}
+
 function openCutModal(index) {
   if (busy) return;
   const item = items[index];
@@ -870,12 +894,21 @@ function openCutModal(index) {
   cutFileNameEl.textContent = displayName(item);
   cutMinInput.value = "0";
   cutSecInput.value = "0";
+  cutUseCurrentBtn.disabled = false;
+  cutConfirmBtn.disabled = false;
   const sliceDur = formatDuration(item.duration);
   setCutHint(sliceDur
     ? `Indica il punto del taglio, tra 0:00 e ${sliceDur}. Puoi anche mettere in pausa il video nel punto giusto e premere "Usa il punto attuale".`
     : 'Indica il punto del taglio (minuti : secondi), oppure metti in pausa il video nel punto giusto e premi "Usa il punto attuale".');
   cutModal.hidden = false;
 }
+
+// Formats like AVI can be cut but not played by the browser: say so.
+cutVideo.addEventListener("error", () => {
+  if (cutIndex === null) return;
+  cutUseCurrentBtn.disabled = true;
+  setCutHint("Il browser non riesce a riprodurre questo formato, ma puoi tagliarlo lo stesso: inserisci a mano minuto e secondo del taglio.");
+});
 
 function closeCutModal() {
   try { cutVideo.pause(); } catch (_) {}
@@ -920,9 +953,10 @@ cutUseCurrentBtn.addEventListener("click", () => {
 cutCancelBtn.addEventListener("click", closeCutModal);
 cutModal.addEventListener("click", (e) => { if (e.target === cutModal) closeCutModal(); });
 
-cutConfirmBtn.addEventListener("click", () => {
+cutConfirmBtn.addEventListener("click", async () => {
   if (cutIndex === null) return;
-  const item = items[cutIndex];
+  const index = cutIndex;
+  const item = items[index];
   const m = parseInt(cutMinInput.value, 10) || 0;
   const s = parseFloat(cutSecInput.value) || 0;
   const rel = m * 60 + s; // cut point, relative to this slice's start
@@ -931,6 +965,31 @@ cutConfirmBtn.addEventListener("click", () => {
     setCutHint("Indica un punto di taglio maggiore di 0:00.", true);
     return;
   }
+
+  // Without a known length a cut past the end would create an empty part.
+  if (!(item.fileDur > 0)) {
+    busy = true;
+    render();
+    cutConfirmBtn.disabled = true;
+    setCutHint("Verifica della durata del video…");
+    try {
+      applyFileDuration(item.file, await probeFileDuration(item.file));
+    } catch (err) {
+      console.error(err);
+    } finally {
+      busy = false;
+      cutConfirmBtn.disabled = false;
+      setStatus("");
+      render();
+    }
+    if (cutIndex !== index) return; // dialog closed while checking
+    if (!(item.fileDur > 0)) {
+      setCutHint("Impossibile leggere la durata di questo video: il file potrebbe essere danneggiato.", true);
+      return;
+    }
+    cutFileNameEl.textContent = displayName(item);
+  }
+
   if (isFinite(item.duration) && item.duration > 0 && rel >= item.duration) {
     setCutHint(`Il taglio deve cadere prima della fine (${formatDuration(item.duration)}).`, true);
     return;
@@ -1163,6 +1222,15 @@ discardBtn.addEventListener("click", () => { clearPreview(); setStatus(""); });
 
 // --- Save a single slice as its own file -------------------------------------
 
+// A part that starts at/after the real end of its file would encode to an
+// empty, broken video: stop with a message the user can act on instead.
+function assertInsideFile(item, start, fileEnd) {
+  if (fileEnd > 0 && start >= fileEnd - 0.05) {
+    throw new Error(`la parte "${displayName(item)}" inizia dopo la fine del video ` +
+      `(che dura ${formatDuration(fileEnd)}). Rimuovila o rifai il taglio.`);
+  }
+}
+
 async function savePart(index) {
   if (busy) return;
   const item = items[index];
@@ -1185,8 +1253,10 @@ async function savePart(index) {
 
     setStatus("Analisi del video…", "busy");
     const info = await probe(name);
+    applyFileDuration(item.file, info.duration);
     const start = Math.max(0, item.start || 0);
     const fileEnd = info.duration || item.fileDur || 0;
+    assertInsideFile(item, start, fileEnd);
     const end = item.end !== null ? (fileEnd ? Math.min(item.end, fileEnd) : item.end) : fileEnd;
     const dur = Math.max(end - start, 0.05);
 
@@ -1207,14 +1277,13 @@ async function savePart(index) {
     setProgress(null);
     showPreview(blob, suggestedPartName(item));
     setStatus(`✓ Parte pronta (${formatSize(blob.size)}): guarda l'anteprima e salva.`, "success");
-
-    await cleanupFS([name], ["out.mp4"]);
   } catch (err) {
     progressActive = false;
     console.error(err);
     setProgress(null);
     setStatus("Errore durante l'estrazione: " + (err && err.message ? err.message : "riprova."), "error");
   } finally {
+    await cleanupFS([name], ["out.mp4"]);
     busy = false;
     render();
   }
@@ -1264,7 +1333,9 @@ mergeBtn.addEventListener("click", async () => {
     setStatus("Analisi dei video…", "busy");
     const fileInfos = new Map();
     for (const [file, name] of fileNames) {
-      fileInfos.set(file, await probe(name));
+      const info = await probe(name);
+      fileInfos.set(file, info);
+      applyFileDuration(file, info.duration);
     }
 
     // One segment per item, resolving trim bounds against the probed duration.
@@ -1272,6 +1343,7 @@ mergeBtn.addEventListener("click", async () => {
       const info = fileInfos.get(it.file);
       const start = Math.max(0, it.start || 0);
       const fileEnd = info.duration || it.fileDur || 0;
+      assertInsideFile(it, start, fileEnd);
       const end = it.end !== null ? (fileEnd ? Math.min(it.end, fileEnd) : it.end) : fileEnd;
       return {
         name: fileNames.get(it.file),
@@ -1304,14 +1376,13 @@ mergeBtn.addEventListener("click", async () => {
     setProgress(null);
     showPreview(blob, "video-unito");
     setStatus(`✓ Video pronto (${formatSize(blob.size)}): guarda l'anteprima e salva.`, "success");
-
-    await cleanupFS([...fileNames.values()], ["out.mp4", "list.txt", coverName].filter(Boolean));
   } catch (err) {
     progressActive = false;
     console.error(err);
     setProgress(null);
     setStatus("Errore durante l'unione: " + (err && err.message ? err.message : "riprova con video più piccoli."), "error");
   } finally {
+    await cleanupFS([...fileNames.values()], ["out.mp4", "list.txt", coverName].filter(Boolean));
     busy = false;
     render();
   }
