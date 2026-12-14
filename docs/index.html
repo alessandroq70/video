@@ -209,6 +209,58 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
   font-variant-numeric: tabular-nums;
 }
 
+/* Live job panel: steps, bar, time/ETA line, engine output. */
+.job { margin-top: 18px; }
+.job .progress-row { margin-top: 8px; }
+
+.job-steps {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.job-steps li::before { content: "○ "; }
+.job-steps li.done { color: var(--success); }
+.job-steps li.done::before { content: "✓ "; }
+.job-steps li.active { color: var(--text); font-weight: 600; }
+.job-steps li.active::before {
+  content: "● ";
+  color: var(--primary);
+  animation: job-pulse 1.2s ease-in-out infinite;
+}
+@keyframes job-pulse { 50% { opacity: 0.25; } }
+
+.job-time {
+  margin: 8px 0 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.job-details { margin-top: 6px; }
+.job-details summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.job-stats { margin: 6px 0 0; font-size: 0.8rem; color: var(--muted); }
+.job-log {
+  margin: 6px 0 0;
+  max-height: 170px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--control-bg);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 .actions { display: flex; gap: 12px; margin-top: 24px; }
 
 .btn {
@@ -483,9 +535,18 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
       <label class="check-label"><input type="checkbox" id="fade-edges" /> Apri dal nero e chiudi al nero (inizio e fine del filmato)</label>
     </div>
 
-    <div class="progress-row" id="progress-wrap" hidden>
-      <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
-      <span id="progress-label" class="progress-label"></span>
+    <div id="job" class="job" hidden>
+      <ol id="job-steps" class="job-steps"></ol>
+      <div class="progress-row">
+        <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
+        <span id="progress-label" class="progress-label"></span>
+      </div>
+      <p id="job-time" class="job-time"></p>
+      <details id="job-details" class="job-details">
+        <summary>Dettagli tecnici</summary>
+        <p id="job-stats" class="job-stats"></p>
+        <pre id="job-log" class="job-log"></pre>
+      </details>
     </div>
 
     <div class="actions">
@@ -562,7 +623,8 @@ let items = [];
 let cover = null;       // optional cover image File shown at the start
 let ffmpeg = null;      // lazily created FFmpeg instance
 let logBuffer = [];     // captured ffmpeg log lines for the current command
-let progressActive = false; // only track ffmpeg progress during the real merge
+let job = null;         // the running merge/extraction shown in the job panel
+let jobTimer = null;    // ticks the elapsed-time / ETA line once a second
 let resultBlob = null;  // finished video waiting in the preview
 let resultUrl = null;   // object URL backing the preview player
 let dragIndex = null;   // index being dragged for list reordering
@@ -577,9 +639,13 @@ const summaryEl = document.getElementById("summary");
 const mergeBtn = document.getElementById("merge-btn");
 const clearBtn = document.getElementById("clear-btn");
 const statusEl = document.getElementById("status");
-const progressWrap = document.getElementById("progress-wrap");
+const jobEl = document.getElementById("job");
+const jobStepsEl = document.getElementById("job-steps");
 const progressBar = document.getElementById("progress-bar");
 const progressLabel = document.getElementById("progress-label");
+const jobTimeEl = document.getElementById("job-time");
+const jobStatsEl = document.getElementById("job-stats");
+const jobLogEl = document.getElementById("job-log");
 const coverInput = document.getElementById("cover-input");
 const coverBtn = document.getElementById("cover-btn");
 const coverNameEl = document.getElementById("cover-name");
@@ -627,18 +693,203 @@ function setStatus(message, kind) {
   statusEl.className = "status" + (kind ? " " + kind : "");
 }
 
-function setProgress(fraction) {
-  if (fraction == null) {
-    progressWrap.hidden = true;
-    progressBar.style.width = "0%";
-    progressLabel.textContent = "";
-    return;
-  }
-  progressWrap.hidden = false;
-  const pct = Math.max(0, Math.min(100, Math.round(fraction * 100)));
-  progressBar.style.width = pct + "%";
-  progressLabel.textContent = pct + "%";
+// --- Job panel: steps, overall bar, time left, live engine output -----------
+
+// Each step owns a slice of the overall bar. Encoding is by far the longest
+// part of any job, so it gets almost all of it.
+const JOB_STEPS = [
+  { key: "engine", label: "Motore video", from: 0, to: 0.03 },
+  { key: "load", label: "Caricamento", from: 0.03, to: 0.06 },
+  { key: "probe", label: "Analisi", from: 0.06, to: 0.08 },
+  { key: "encode", label: "Elaborazione", from: 0.08, to: 0.99 },
+  { key: "finish", label: "Anteprima", from: 0.99, to: 1 },
+];
+const APP_TITLE = "Video Studio";
+const BASE_TITLE = document.title;
+const JOB_LOG_LINES = 12;
+
+function decimal(n, digits) {
+  return n.toFixed(digits).replace(".", ",");
 }
+
+// Wall-clock "HH:MM" for a performance.now() timestamp.
+function clockTime(stamp) {
+  const d = new Date(Date.now() + (stamp - performance.now()));
+  return d.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" });
+}
+
+// Coarse wording so the estimate reads calmly instead of flickering.
+function formatRemaining(sec) {
+  if (sec < 8) return "pochi secondi";
+  if (sec < 53) return `circa ${Math.round(sec / 5) * 5} secondi`;
+  if (sec < 90) return "circa 1 minuto";
+  const min = Math.round(sec / 60);
+  if (min < 60) return `circa ${min} minuti`;
+  return `circa ${Math.floor(min / 60)} h ${min % 60} min`;
+}
+
+function jobStart() {
+  job = {
+    startedAt: performance.now(),
+    step: 0,
+    fraction: 0,   // progress inside the current step, 0..1
+    detail: "",    // what the current step is doing, e.g. "File 1 di 2: …"
+    encode: null,  // set while encoding, see jobEncode()
+    log: [],       // last engine output lines
+  };
+  jobStepsEl.innerHTML = JOB_STEPS.map((s) => `<li>${s.label}</li>`).join("");
+  jobEl.hidden = false;
+  clearInterval(jobTimer);
+  jobTimer = setInterval(renderJob, 1000);
+  renderJob();
+}
+
+function jobStep(key, detail = "") {
+  if (!job) return;
+  job.step = JOB_STEPS.findIndex((s) => s.key === key);
+  job.fraction = 0;
+  job.detail = detail;
+  job.encode = null;
+  renderJob();
+}
+
+function jobProgress(fraction, detail) {
+  if (!job) return;
+  job.fraction = Math.max(0, Math.min(1, fraction));
+  if (detail !== undefined) job.detail = detail;
+  renderJob();
+}
+
+// Encoding progress is measured as seconds of finished video out of the
+// expected length of the result, which also gives the speed and time left.
+function jobEncode(totalSeconds) {
+  if (!job) return;
+  jobStep("encode");
+  job.encode = {
+    total: Math.max(totalSeconds, 0.1),
+    startedAt: performance.now(),
+    out: 0,         // seconds of video produced so far
+    endsAt: null,   // projected end (performance.now() timestamp)
+    samples: [],    // recent { at, out } points, for the current speed
+    speed: null, frame: null, fps: null, sizeKB: null,
+  };
+  renderJob();
+}
+
+function jobEncodedUpTo(seconds) {
+  const e = job && job.encode;
+  if (!e || !(seconds > e.out)) return;
+  e.out = Math.min(seconds, e.total);
+  job.fraction = e.out / e.total;
+  const now = performance.now();
+  // Speed over the last ~20 s: the first seconds of an encode are slower
+  // (start-up), so an average since the start would overestimate time left.
+  e.samples.push({ at: now, out: e.out });
+  while (e.samples.length > 2 && now - e.samples[1].at > 20000) e.samples.shift();
+  const first = e.samples[0];
+  const span = now - first.at;
+  // Wait for a few seconds of data before projecting; then smooth lightly.
+  if (e.out < 0.5 || now - e.startedAt < 3000 || span < 2000) return;
+  const rate = (e.out - first.out) / span; // seconds of video per millisecond
+  if (!(rate > 0)) return;
+  const endsAt = now + (e.total - e.out) / rate;
+  e.endsAt = e.endsAt == null ? endsAt : e.endsAt * 0.7 + endsAt * 0.3;
+}
+
+// Every engine log line: kept for "Dettagli tecnici", and while encoding the
+// periodic stats line ("frame=… fps=… size=… time=… speed=…") is parsed.
+function jobLogLine(message) {
+  if (!job) return;
+  job.log.push(message);
+  if (job.log.length > JOB_LOG_LINES) job.log.shift();
+  const e = job.encode;
+  if (e) {
+    const t = /time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(message);
+    const sp = /speed=\s*([\d.]+)x/.exec(message);
+    const fr = /frame=\s*(\d+)/.exec(message);
+    const fp = /fps=\s*([\d.]+)/.exec(message);
+    const sz = /size=\s*(\d+)\s*(?:kB|KiB)/.exec(message);
+    if (sp) e.speed = parseFloat(sp[1]);
+    if (fr) e.frame = parseInt(fr[1], 10);
+    if (fp) e.fps = parseFloat(fp[1]);
+    if (sz) e.sizeKB = parseInt(sz[1], 10);
+    if (t) jobEncodedUpTo((+t[1]) * 3600 + (+t[2]) * 60 + parseFloat(t[3]));
+  }
+  renderJob();
+}
+
+function renderJob() {
+  if (!job) return;
+  const now = performance.now();
+  const step = JOB_STEPS[job.step];
+  const overall = step.from + (step.to - step.from) * job.fraction;
+  const pct = Math.floor(overall * 100);
+  progressBar.style.width = (overall * 100).toFixed(1) + "%";
+  progressLabel.textContent = pct + "%";
+  document.title = `${pct}% · ${APP_TITLE}`;
+
+  Array.from(jobStepsEl.children).forEach((li, i) => {
+    li.className = i < job.step ? "done" : i === job.step ? "active" : "";
+  });
+
+  const parts = [];
+  const e = job.encode;
+  if (e) {
+    parts.push(`Elaborati ${formatDuration(e.out) || "0:00"} di ${formatDuration(e.total) || "0:01"}`);
+    if (e.endsAt != null) {
+      const left = Math.max(0, (e.endsAt - now) / 1000);
+      let eta = `mancano ${formatRemaining(left)}`;
+      if (left >= 120) eta += ` (fine verso le ${clockTime(e.endsAt)})`;
+      parts.push(eta);
+    } else {
+      parts.push("calcolo del tempo rimanente…");
+    }
+  } else if (job.detail) {
+    parts.push(job.detail);
+  }
+  parts.push(`tempo trascorso ${formatDuration((now - job.startedAt) / 1000) || "0:00"}`);
+  jobTimeEl.textContent = parts.join(" · ");
+
+  const stats = [];
+  if (e) {
+    if (e.frame != null) stats.push(`fotogramma ${e.frame}`);
+    if (e.fps) stats.push(`${decimal(e.fps, 0)} fotogrammi/s`);
+    if (e.speed) stats.push(`velocità ${decimal(e.speed, 2)}× (${decimal(e.speed, 2)} s di video ogni secondo)`);
+    if (e.sizeKB) stats.push(`file finora ${formatSize(e.sizeKB * 1024)}`);
+  }
+  jobStatsEl.textContent = stats.length ? stats.join(" · ") : "Ultimi messaggi del motore video:";
+  jobLogEl.textContent = job.log.join("\n");
+  jobLogEl.scrollTop = jobLogEl.scrollHeight;
+}
+
+// Hides the panel and returns how long the job took, in seconds. If the tab
+// is in the background, its title says the job is over until it's reopened.
+function jobEnd(outcome) {
+  clearInterval(jobTimer);
+  jobTimer = null;
+  const took = job ? (performance.now() - job.startedAt) / 1000 : 0;
+  job = null;
+  jobEl.hidden = true;
+  progressBar.style.width = "0%";
+  progressLabel.textContent = "";
+  if (document.hidden) {
+    document.title = (outcome === "done" ? "✓ Pronto" : "⚠ Errore") + ` · ${APP_TITLE}`;
+  } else {
+    document.title = BASE_TITLE;
+  }
+  return took;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !job) document.title = BASE_TITLE;
+});
+
+// Closing or reloading the tab would throw away minutes of work.
+window.addEventListener("beforeunload", (e) => {
+  if (!busy) return;
+  e.preventDefault();
+  e.returnValue = "";
+});
 
 function isVideo(file) {
   return (file.type && file.type.startsWith("video/")) || VIDEO_EXT.test(file.name);
@@ -1086,23 +1337,60 @@ cutConfirmBtn.addEventListener("click", async () => {
 
 // --- FFmpeg (loaded lazily on first use) -----------------------------------
 
+// Size of ffmpeg-core.wasm 0.12.6. unpkg sends it compressed and without a
+// length header, so the download is measured against this.
+const WASM_BYTES = 32129114;
+
+// Like toBlobURL, but reports the bytes received while downloading.
+async function blobURLWithProgress(url, mime, onBytes) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`download del motore video non riuscito (${res.status}).`);
+  const chunks = [];
+  if (res.body && res.body.getReader) {
+    const reader = res.body.getReader();
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      onBytes(received);
+    }
+  } else {
+    chunks.push(await res.arrayBuffer());
+  }
+  return URL.createObjectURL(new Blob(chunks, { type: mime }));
+}
+
 async function ensureFFmpeg() {
   if (ffmpeg) return ffmpeg;
-  setStatus("Preparazione del motore video… (primo avvio: scarica ~30 MB)", "busy");
+  setStatus("Preparazione del motore video…", "busy");
   const instance = new FFmpeg();
-  instance.on("log", ({ message }) => { logBuffer.push(message); });
-  // Registered once here (not per merge) so listeners don't pile up. The
-  // probe execs also emit progress events, hence the progressActive gate.
-  instance.on("progress", ({ progress }) => {
-    if (progressActive && progress >= 0 && progress <= 1) setProgress(progress);
+  // Registered once here (not per job) so listeners don't pile up. Progress
+  // is read from ffmpeg's own stats lines (see jobLogLine), not from the
+  // "progress" event: that one measures against the first input's length
+  // (wrong for cuts) and, from the second command on, its first event
+  // carries a garbage time that would jump the bar to the end.
+  instance.on("log", ({ message }) => {
+    logBuffer.push(message);
+    jobLogLine(message);
   });
   // Tutto caricato come blob di pari-origine: da CDN un Worker cross-origin
   // verrebbe bloccato, mentre un worker-blob può importare il core-blob (ESM).
-  await instance.load({
-    classWorkerURL: await toBlobURL(WORKER_URL, "text/javascript"),
-    coreURL: await toBlobURL(`${CORE_BASE}/ffmpeg-core.js`, "text/javascript"),
-    wasmURL: await toBlobURL(`${CORE_BASE}/ffmpeg-core.wasm`, "application/wasm"),
+  const classWorkerURL = await toBlobURL(WORKER_URL, "text/javascript");
+  const coreURL = await toBlobURL(`${CORE_BASE}/ffmpeg-core.js`, "text/javascript");
+  const totalMB = Math.round(WASM_BYTES / 1e6);
+  let shownMB = -1;
+  const wasmURL = await blobURLWithProgress(`${CORE_BASE}/ffmpeg-core.wasm`, "application/wasm", (bytes) => {
+    const mb = Math.min(Math.floor(bytes / 1e6), totalMB);
+    if (mb === shownMB) return;
+    shownMB = mb;
+    const text = `Download ${mb} di ${totalMB} MB (solo al primo avvio)`;
+    setStatus(`Preparazione del motore video… ${text}`, "busy");
+    jobProgress(bytes / WASM_BYTES, text);
   });
+  setStatus("Avvio del motore video…", "busy");
+  await instance.load({ classWorkerURL, coreURL, wasmURL });
   ffmpeg = instance;
   return ffmpeg;
 }
@@ -1155,6 +1443,7 @@ async function tryFastConcat(infos, names, out) {
 
   const list = names.map((n) => `file '${n}'`).join("\n");
   await ffmpeg.writeFile("list.txt", new TextEncoder().encode(list));
+  jobEncode(infos.reduce((sum, i) => sum + i.duration, 0));
   try {
     await ffmpeg.exec(["-y", "-f", "concat", "-safe", "0", "-i", "list.txt",
       "-c", "copy", "-movflags", "+faststart", out]);
@@ -1274,6 +1563,7 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
     "-movflags", "+faststart", out
   );
 
+  jobEncode(total);
   await ffmpeg.exec(args);
   if (!(await fileExists(out))) {
     throw new Error("FFmpeg non è riuscito a unire i video.");
@@ -1367,12 +1657,14 @@ async function savePart(index) {
   const name = `part.${extOf(item.file.name)}`;
 
   try {
+    jobStart();
     await ensureFFmpeg();
 
+    jobStep("load", `${item.file.name} (${formatSize(item.file.size)})`);
     setStatus("Caricamento del file…", "busy");
-    setProgress(0);
     await ffmpeg.writeFile(name, await fetchFile(item.file));
 
+    jobStep("probe");
     setStatus("Analisi del video…", "busy");
     const info = await probe(name);
     applyFileDuration(item.file, info.duration);
@@ -1382,27 +1674,26 @@ async function savePart(index) {
     const end = item.end !== null ? (fileEnd ? Math.min(item.end, fileEnd) : item.end) : fileEnd;
     const dur = Math.max(end - start, 0.05);
 
-    setStatus("Preparazione della parte…", "busy");
-    progressActive = true;
+    setStatus("Preparazione della parte… non chiudere questa scheda.", "busy");
     const args = ["-y"];
     // Input-side seeking: fast, and frame-accurate when re-encoding.
     if (isTrimmed(item)) args.push("-ss", start.toFixed(3), "-t", dur.toFixed(3));
     args.push("-i", name, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23");
     if (info.hasAudio) args.push("-c:a", "aac", "-b:a", "192k");
     args.push("-movflags", "+faststart", "out.mp4");
+    jobEncode(dur);
     await ffmpeg.exec(args);
-    progressActive = false;
     if (!(await fileExists("out.mp4"))) throw new Error("estrazione non riuscita.");
 
+    jobStep("finish");
     const data = await ffmpeg.readFile("out.mp4");
     const blob = new Blob([data.buffer], { type: "video/mp4" });
-    setProgress(null);
+    const took = jobEnd("done");
     showPreview(blob, suggestedPartName(item));
-    setStatus(`✓ Parte pronta (${formatSize(blob.size)}): guarda l'anteprima e salva.`, "success");
+    setStatus(`✓ Parte pronta in ${formatDuration(took) || "0:01"} (${formatSize(blob.size)}): guarda l'anteprima e salva.`, "success");
   } catch (err) {
-    progressActive = false;
+    jobEnd("error");
     console.error(err);
-    setProgress(null);
     setStatus("Errore durante l'estrazione: " + (err && err.message ? err.message : "riprova."), "error");
   } finally {
     await cleanupFS([name], ["out.mp4"]);
@@ -1440,21 +1731,34 @@ mergeBtn.addEventListener("click", async () => {
   let coverName = null;
 
   try {
+    jobStart();
     await ensureFFmpeg();
 
+    jobStep("load");
     setStatus("Caricamento dei file…", "busy");
-    setProgress(0);
+    const loadBytes = [...fileNames.keys()].reduce((sum, f) => sum + f.size, 0) + (cover ? cover.size : 0) || 1;
+    let loaded = 0;
+    let fileNo = 0;
     for (const [file, name] of fileNames) {
+      fileNo++;
+      jobProgress(loaded / loadBytes,
+        `File ${fileNo} di ${fileNames.size}: ${file.name} (${formatSize(file.size)})`);
       await ffmpeg.writeFile(name, await fetchFile(file));
+      loaded += file.size;
     }
     if (cover) {
+      jobProgress(loaded / loadBytes, `Immagine di copertina: ${cover.name}`);
       coverName = `cover.${extOf(cover.name)}`;
       await ffmpeg.writeFile(coverName, await fetchFile(cover));
     }
 
+    jobStep("probe");
     setStatus("Analisi dei video…", "busy");
     const fileInfos = new Map();
+    fileNo = 0;
     for (const [file, name] of fileNames) {
+      jobProgress(fileNo / fileNames.size, `Video ${fileNo + 1} di ${fileNames.size}: ${file.name}`);
+      fileNo++;
       const info = await probe(name);
       fileInfos.set(file, info);
       applyFileDuration(file, info.duration);
@@ -1480,8 +1784,8 @@ mergeBtn.addEventListener("click", async () => {
     const effects = currentEffects();
     const wantsEffects = !!effects.transition || effects.fadeEdges;
 
-    setStatus("Unione in corso… può richiedere qualche minuto.", "busy");
-    progressActive = true;
+    setStatus("Unione in corso… non chiudere questa scheda (puoi usarne altre: " +
+      "la percentuale si vede anche nel titolo della scheda).", "busy");
     let usedTransition = 0;
     if (coverName || anyTrim || wantsEffects) {
       // Covers, cuts, transitions and fades all need the re-encode path.
@@ -1493,12 +1797,12 @@ mergeBtn.addEventListener("click", async () => {
       const fast = await tryFastConcat(infos, names, "out.mp4");
       if (!fast) await reencodeConcat(segs, "out.mp4", null, effects);
     }
-    progressActive = false;
 
+    jobStep("finish");
     const data = await ffmpeg.readFile("out.mp4");
     const blob = new Blob([data.buffer], { type: "video/mp4" });
 
-    setProgress(null);
+    const took = jobEnd("done");
     showPreview(blob, "video-unito");
     let note = "";
     if (effects.transition && usedTransition === 0) {
@@ -1506,11 +1810,11 @@ mergeBtn.addEventListener("click", async () => {
     } else if (effects.transition && usedTransition < effects.transition.duration - 0.05) {
       note = ` Transizioni accorciate a ${usedTransition.toFixed(1).replace(".", ",")} s per lo spezzone più corto.`;
     }
-    setStatus(`✓ Video pronto (${formatSize(blob.size)}): guarda l'anteprima e salva.${note}`, "success");
+    setStatus(`✓ Video pronto in ${formatDuration(took) || "0:01"} (${formatSize(blob.size)}): ` +
+      `guarda l'anteprima e salva.${note}`, "success");
   } catch (err) {
-    progressActive = false;
+    jobEnd("error");
     console.error(err);
-    setProgress(null);
     setStatus("Errore durante l'unione: " + (err && err.message ? err.message : "riprova con video più piccoli."), "error");
   } finally {
     await cleanupFS([...fileNames.values()], ["out.mp4", "list.txt", coverName].filter(Boolean));
