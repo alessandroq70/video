@@ -31,14 +31,21 @@ grazie a **[ffmpeg.wasm](https://ffmpegwasm.netlify.app/)**.
   - se i video hanno **stesso formato/risoluzione** vengono uniti senza
     riconversione (veloce e senza perdita di qualità);
   - se hanno **formati o risoluzioni diversi**, vengono riconvertiti in un MP4
-    standard (H.264/AAC), adattando le dimensioni a un formato comune e
-    aggiungendo una traccia audio silenziosa dove manca.
+    standard (H.264/AAC), con una traccia audio silenziosa dove manca.
+    **Il primo video della lista decide la forma** del filmato (orizzontale,
+    verticale, 4:3…) e la fluidità (fotogrammi al secondo, tra 24 e 60);
+    gli altri vengono adattati **senza deformarli**, con bande nere dove la
+    forma è diversa. La risoluzione è quella dei video più grandi.
+  - i video dei telefoni girati in verticale restano dritti, e i DVD 16:9
+    (pixel non quadrati) mantengono le proporzioni corrette.
 - **Avanzamento dettagliato** durante l'elaborazione: passaggi (motore, caricamento,
   analisi, elaborazione, anteprima), barra con percentuale, minuti di video già
   elaborati, **tempo rimanente stimato** e orario di fine previsto, tempo trascorso.
   La percentuale appare anche nel titolo della scheda del browser (con "✓ Pronto"
   a fine lavoro), e "Dettagli tecnici" mostra in diretta i messaggi del motore video.
   Se provi a chiudere la scheda durante un'elaborazione, il browser chiede conferma.
+- **Pulsante "✕ Annulla"** per interrompere subito un'unione o un salvataggio
+  (chiede conferma); si può ripartire senza riscaricare il motore video.
 - **Anteprima del risultato** direttamente nella pagina: guarda il video unito
   prima di decidere se salvarlo o scartarlo.
 - **Nome del file personalizzabile** al salvataggio, con dialogo
@@ -74,8 +81,10 @@ Poi:
 - L'elaborazione avviene **nel browser**: è adatta a video **piccoli/brevi**.
   File molto grandi o lunghi possono essere lenti o esaurire la memoria della
   scheda del browser.
-- Formati supportati in ingresso: i più comuni (MP4, MOV, MKV, WEBM, AVI, …).
-  L'uscita è sempre MP4.
+- Formati provati in ingresso: MP4 (H.264, HEVC), MOV (anche ProRes), MKV
+  (anche con audio AC3), WEBM (VP9/Opus), AVI, MPEG-2 da DVD. L'uscita è
+  sempre MP4 (H.264/AAC). Le miniature in elenco dipendono dal browser: per
+  alcuni formati (es. AVI) possono mancare, ma l'unione funziona lo stesso.
 - Consigliati i browser basati su Chromium (Chrome, Edge) per il dialogo di
   salvataggio "Salva con nome".
 
