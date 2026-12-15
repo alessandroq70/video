@@ -505,6 +505,31 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
 
 .cut-hint.error { color: var(--danger); }
 
+.modal { max-height: calc(100vh - 32px); overflow-y: auto; }
+
+.keep-box {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.keep-box h3 { margin: 0 0 4px; font-size: 1rem; }
+.keep-help { margin: 0 0 8px; font-size: 0.82rem; color: var(--muted); }
+.keep-box textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  resize: vertical;
+}
+.keep-confirm { width: 100%; margin-top: 10px; }
+
   </style>
   <!-- ffmpeg.wasm (single-thread core: nessun header speciale richiesto) -->
   <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.js"></script>
@@ -605,6 +630,15 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
         <button type="button" id="cut-cancel" class="btn btn-secondary">Annulla</button>
         <button type="button" id="cut-confirm" class="btn btn-primary">✂️ Dividi</button>
       </div>
+
+      <div class="keep-box">
+        <h3>📋 Oppure tieni solo alcuni pezzi</h3>
+        <p class="keep-help">Scrivi i pezzi da tenere, separati da virgola, con i tempi <b>dall'inizio del video originale</b>. Tutto il resto viene tolto.</p>
+        <textarea id="keep-input" rows="2" spellcheck="false"
+          placeholder="es. 0:00-0:41, 0:46-0:53, 1:42-2:05, 2:30-fine"></textarea>
+        <p id="keep-hint" class="cut-hint"></p>
+        <button type="button" id="keep-confirm" class="btn btn-primary keep-confirm">✂️ Tieni solo questi pezzi</button>
+      </div>
     </div>
   </div>
 
@@ -688,6 +722,9 @@ const cutUseCurrentBtn = document.getElementById("cut-use-current");
 const cutHintEl = document.getElementById("cut-hint");
 const cutCancelBtn = document.getElementById("cut-cancel");
 const cutConfirmBtn = document.getElementById("cut-confirm");
+const keepInput = document.getElementById("keep-input");
+const keepHintEl = document.getElementById("keep-hint");
+const keepConfirmBtn = document.getElementById("keep-confirm");
 
 // --- Helpers ---------------------------------------------------------------
 
@@ -1232,6 +1269,73 @@ function setCutHint(message, isError) {
   cutHintEl.className = "cut-hint" + (isError ? " error" : "");
 }
 
+function setKeepHint(message, isError) {
+  keepHintEl.textContent = message || "";
+  keepHintEl.className = "cut-hint" + (isError ? " error" : "");
+}
+
+// Make sure the item's file length is known (asks ffmpeg for formats the
+// browser can't read). Returns false, with a message, if it can't be read
+// or the dialog was closed meanwhile.
+async function ensureKnownLength(item, index, hint) {
+  if (item.fileDur > 0) return true;
+  busy = true;
+  render();
+  cutConfirmBtn.disabled = true;
+  keepConfirmBtn.disabled = true;
+  hint("Verifica della durata del video…");
+  try {
+    applyFileDuration(item.file, await probeFileDuration(item.file));
+  } catch (err) {
+    console.error(err);
+  } finally {
+    busy = false;
+    cutConfirmBtn.disabled = false;
+    keepConfirmBtn.disabled = false;
+    setStatus("");
+    render();
+  }
+  if (cutIndex !== index) return false; // dialog closed while checking
+  if (!(item.fileDur > 0)) {
+    hint("Impossibile leggere la durata di questo video: il file potrebbe essere danneggiato.", true);
+    return false;
+  }
+  hint("");
+  cutFileNameEl.textContent = displayName(item);
+  return true;
+}
+
+// "1:42", "01:42.5", "0:01:42", "102" → seconds; null if not a time.
+function parseTime(text) {
+  if (!/^\d+(:\d{1,2}){0,2}(\.\d+)?$/.test(text)) return null;
+  const parts = text.split(":");
+  let s = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const v = parseFloat(parts[i]);
+    if (i > 0 && v >= 60) return null;
+    s = s * 60 + v;
+  }
+  return s;
+}
+
+// "0:00-0:41, 0:46-0:53; 1:28-fine" → [{ from, to }] (to = null for "fine").
+// Throws an Error with a readable message.
+function parseRanges(text) {
+  const pieces = text.split(/[,;\n]+/).map((p) => p.trim()).filter(Boolean);
+  if (!pieces.length) throw new Error("Scrivi almeno un pezzo, per esempio 0:00-0:41.");
+  return pieces.map((piece) => {
+    const m = /^([\d:.]+)\s*(?:-|–|—|\ba\b)\s*([\d:.]+|fine|end)$/i.exec(piece);
+    if (!m) throw new Error(`Non capisco "${piece}": scrivi inizio-fine, per esempio 0:46-0:53.`);
+    const from = parseTime(m[1]);
+    const to = /^(fine|end)$/i.test(m[2]) ? null : parseTime(m[2]);
+    if (from === null || (to === null && !/^(fine|end)$/i.test(m[2]))) {
+      throw new Error(`Tempo non valido in "${piece}": usa minuti:secondi, per esempio 1:42.`);
+    }
+    if (to !== null && to <= from) throw new Error(`In "${piece}" la fine viene prima dell'inizio.`);
+    return { from, to, piece };
+  });
+}
+
 // Record a file's real length (from the browser or from ffmpeg) on every item
 // cut from it, so the list and the cut dialog can show and validate lengths.
 function applyFileDuration(file, fileDur) {
@@ -1267,6 +1371,9 @@ function openCutModal(index) {
   cutSecInput.value = "0";
   cutUseCurrentBtn.disabled = false;
   cutConfirmBtn.disabled = false;
+  keepConfirmBtn.disabled = false;
+  keepInput.value = "";
+  setKeepHint("");
   const sliceDur = formatDuration(item.duration);
   setCutHint(sliceDur
     ? `Indica il punto del taglio, tra 0:00 e ${sliceDur}. Puoi anche mettere in pausa il video nel punto giusto e premere "Usa il punto attuale".`
@@ -1338,28 +1445,7 @@ cutConfirmBtn.addEventListener("click", async () => {
   }
 
   // Without a known length a cut past the end would create an empty part.
-  if (!(item.fileDur > 0)) {
-    busy = true;
-    render();
-    cutConfirmBtn.disabled = true;
-    setCutHint("Verifica della durata del video…");
-    try {
-      applyFileDuration(item.file, await probeFileDuration(item.file));
-    } catch (err) {
-      console.error(err);
-    } finally {
-      busy = false;
-      cutConfirmBtn.disabled = false;
-      setStatus("");
-      render();
-    }
-    if (cutIndex !== index) return; // dialog closed while checking
-    if (!(item.fileDur > 0)) {
-      setCutHint("Impossibile leggere la durata di questo video: il file potrebbe essere danneggiato.", true);
-      return;
-    }
-    cutFileNameEl.textContent = displayName(item);
-  }
+  if (!(await ensureKnownLength(item, index, setCutHint))) return;
 
   if (isFinite(item.duration) && item.duration > 0 && rel >= item.duration) {
     setCutHint(`Il taglio deve cadere prima della fine (${formatDuration(item.duration)}).`, true);
@@ -1382,6 +1468,49 @@ cutConfirmBtn.addEventListener("click", async () => {
   loadMeta(first);
   loadMeta(second);
   setStatus(`✂️ Video diviso in due parti a ${formatDuration(cutAbs)}.`, "success");
+});
+
+// "Tieni solo questi pezzi": replace the item with the listed slices, in the
+// order written. Times count from the start of the original file.
+keepConfirmBtn.addEventListener("click", async () => {
+  if (cutIndex === null) return;
+  const index = cutIndex;
+  const item = items[index];
+  let ranges;
+  try {
+    ranges = parseRanges(keepInput.value);
+  } catch (err) {
+    setKeepHint(err.message, true);
+    return;
+  }
+  if (!(await ensureKnownLength(item, index, setKeepHint))) return;
+
+  const sliceStart = item.start;
+  const sliceEnd = item.end !== null ? Math.min(item.end, item.fileDur) : item.fileDur;
+  const parts = [];
+  let clipped = false;
+  for (const r of ranges) {
+    if (r.from < sliceStart - 0.05 || r.from >= sliceEnd - 0.05) {
+      setKeepHint(`"${r.piece}" è fuori dal video (che va da ${formatDuration(sliceStart) || "0:00"} a ${formatDuration(sliceEnd)}).`, true);
+      return;
+    }
+    let to = r.to === null ? sliceEnd : r.to;
+    if (to > sliceEnd) { to = sliceEnd; clipped = true; }
+    const from = Math.max(r.from, sliceStart);
+    const toFileEnd = to >= item.fileDur - 0.01 && item.end === null;
+    parts.push({
+      file: item.file, thumb: null, start: from, end: toFileEnd ? null : to,
+      duration: to - from, fileDur: item.fileDur,
+    });
+  }
+
+  items.splice(index, 1, ...parts);
+  closeCutModal();
+  render();
+  parts.forEach(loadMeta);
+  const total = parts.reduce((s, p) => s + p.duration, 0);
+  setStatus(`✂️ Tenuti ${parts.length} ${parts.length === 1 ? "pezzo" : "pezzi"} (${formatDuration(total) || "0:00"} in tutto).` +
+    (clipped ? " L'ultimo pezzo è stato fermato alla fine del video." : ""), "success");
 });
 
 // --- FFmpeg (loaded lazily on first use) -----------------------------------
