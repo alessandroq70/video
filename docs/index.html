@@ -349,6 +349,56 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
 
 .dur-label input:disabled { opacity: 0.45; }
 
+.join-presets {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.join-presets small { flex: 1 1 100%; }
+.chip {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card-bg);
+  color: var(--text);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.chip:hover { background: var(--control-bg); }
+
+/* Per-piece transition flag, shown at the top of each piece's row. */
+.file-item { flex-wrap: wrap; }
+.join-row {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin: -2px 0 2px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 0.8rem;
+  color: var(--primary);
+  cursor: default;
+}
+.join-row.off { color: var(--muted); }
+.join-row.off .join-dur { opacity: 0.45; }
+.join-check { display: flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; }
+.join-dur { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.join-dur input {
+  width: 56px;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card-bg);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
 .btn-cover {
   flex: 0 0 auto;
   padding: 8px 14px;
@@ -571,6 +621,13 @@ h1 { margin: 0 0 4px; font-size: 1.6rem; }
         <option value="zoomin">Zoom</option>
       </select>
       <label class="dur-label">Durata <input type="number" id="transition-dur" value="1" min="0.2" max="3" step="0.1" disabled /> s</label>
+      <div id="join-presets" class="join-presets" hidden>
+        <span>Dove:</span>
+        <button type="button" class="chip" data-preset="all">Tra tutti i pezzi</button>
+        <button type="button" class="chip" data-preset="files">Solo tra video diversi</button>
+        <button type="button" class="chip" data-preset="none">Nessuno</button>
+        <small>Oppure scegli pezzo per pezzo con la casella ↕ nell'elenco.</small>
+      </div>
       <label class="check-label"><input type="checkbox" id="fade-edges" /> Apri dal nero e chiudi al nero (inizio e fine del filmato)</label>
     </div>
 
@@ -708,6 +765,7 @@ const coverDurInput = document.getElementById("cover-dur");
 const transitionTypeInput = document.getElementById("transition-type");
 const transitionDurInput = document.getElementById("transition-dur");
 const fadeEdgesInput = document.getElementById("fade-edges");
+const joinPresetsEl = document.getElementById("join-presets");
 const previewEl = document.getElementById("preview");
 const previewVideo = document.getElementById("preview-video");
 const outNameInput = document.getElementById("out-name");
@@ -1122,6 +1180,7 @@ function render() {
     li.querySelector('[data-act="cut"]').addEventListener("click", () => openCutModal(i));
     li.querySelector('[data-act="save"]').addEventListener("click", () => savePart(i));
     li.querySelector('[data-act="remove"]').addEventListener("click", () => removeAt(i));
+    if (hasJoinBefore(i)) li.prepend(joinRow(item, i));
 
     // Drag & drop reordering (in addition to the arrows).
     li.addEventListener("dragstart", (e) => {
@@ -1155,6 +1214,66 @@ function render() {
   updateSummary();
   mergeBtn.disabled = busy || items.length < 2;
   clearBtn.disabled = busy || items.length === 0;
+}
+
+// --- Per-piece transitions ----------------------------------------------------
+// Each piece says whether there is a transition between it and the piece
+// above (item.transOn, default yes) and how long it lasts (item.transDur,
+// empty = the default length chosen next to the transition type).
+
+function transitionsEnabled() {
+  return transitionTypeInput.value !== "none";
+}
+
+// Piece i has a join above it if it isn't first, or the cover comes first.
+function hasJoinBefore(i) {
+  return transitionsEnabled() && (i > 0 || !!cover);
+}
+
+function joinRow(item, i) {
+  const row = document.createElement("div");
+  row.className = "join-row";
+  const above = i === 0 ? "la copertina" : "il pezzo sopra";
+  row.innerHTML = `
+    <label class="join-check"><input type="checkbox" data-act="join" /> ↕ Transizione con ${above}</label>
+    <label class="join-dur">durata <input type="number" data-act="join-dur" min="0.2" max="3" step="0.1" /> s</label>
+  `;
+  const check = row.querySelector('[data-act="join"]');
+  const durInput = row.querySelector('[data-act="join-dur"]');
+  check.checked = item.transOn !== false;
+  check.disabled = busy;
+  durInput.disabled = busy || !check.checked;
+  durInput.placeholder = String(currentEffects().transition.duration).replace(".", ",");
+  if (item.transDur > 0) durInput.value = String(item.transDur);
+  check.addEventListener("change", () => {
+    item.transOn = check.checked;
+    durInput.disabled = !check.checked;
+    li_updateJoinStyle(row, check.checked);
+  });
+  durInput.addEventListener("change", () => {
+    const d = parseFloat(String(durInput.value).replace(",", "."));
+    item.transDur = isFinite(d) && d > 0 ? Math.max(0.2, Math.min(3, d)) : null;
+    durInput.value = item.transDur ? String(item.transDur) : "";
+  });
+  // Clicking or typing here must not start dragging the whole row.
+  row.addEventListener("mouseenter", () => { const li = row.closest("li"); if (li) li.draggable = false; });
+  row.addEventListener("mouseleave", () => { const li = row.closest("li"); if (li) li.draggable = !busy; });
+  li_updateJoinStyle(row, check.checked);
+  return row;
+}
+
+function li_updateJoinStyle(row, on) {
+  row.classList.toggle("off", !on);
+}
+
+// Quick choices: everywhere, only where the source video changes, nowhere.
+function applyJoinPreset(preset) {
+  items.forEach((it, i) => {
+    if (preset === "all") it.transOn = true;
+    else if (preset === "none") it.transOn = false;
+    else it.transOn = i === 0 ? true : items[i - 1].file !== it.file;
+  });
+  render();
 }
 
 // Bytes of the distinct source files (slices of one file count it once).
@@ -1236,6 +1355,7 @@ function renderCover() {
     coverRemoveBtn.hidden = true;
     coverBtn.textContent = "🖼️ Aggiungi copertina";
   }
+  render(); // the first piece gets (or loses) its join with the cover
 }
 
 // Read the chosen cover duration (seconds), clamped to a sensible range.
@@ -1249,6 +1369,13 @@ function coverDuration() {
 
 transitionTypeInput.addEventListener("change", () => {
   transitionDurInput.disabled = transitionTypeInput.value === "none";
+  joinPresetsEl.hidden = transitionTypeInput.value === "none";
+  render(); // show or hide the per-piece transition flags
+});
+transitionDurInput.addEventListener("change", render); // default shown in the rows
+joinPresetsEl.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-preset]");
+  if (btn && !busy) applyJoinPreset(btn.dataset.preset);
 });
 
 function currentEffects() {
@@ -1456,6 +1583,7 @@ cutConfirmBtn.addEventListener("click", async () => {
   const first = {
     file: item.file, thumb: null, start: item.start, end: cutAbs,
     duration: rel, fileDur: item.fileDur,
+    transOn: item.transOn, transDur: item.transDur,
   };
   const second = {
     file: item.file, thumb: null, start: cutAbs, end: item.end,
@@ -1501,6 +1629,7 @@ keepConfirmBtn.addEventListener("click", async () => {
     parts.push({
       file: item.file, thumb: null, start: from, end: toFileEnd ? null : to,
       duration: to - from, fileDur: item.fileDur,
+      ...(parts.length === 0 ? { transOn: item.transOn, transDur: item.transDur } : {}),
     });
   }
 
@@ -1709,7 +1838,8 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
     // Input-side seeking: fast, and frame-accurate when re-encoding.
     if (seg.trimmed) args.push("-ss", seg.start.toFixed(3), "-t", seg.duration.toFixed(3));
     args.push("-i", seg.name);
-    segments.push({ vIndex: inputIndex++, hasAudio: seg.hasAudio, duration: seg.duration, sar: seg.sar });
+    segments.push({ vIndex: inputIndex++, hasAudio: seg.hasAudio, duration: seg.duration, sar: seg.sar,
+      transOn: seg.transOn !== false, transDur: seg.transDur });
   });
 
   // Add a finite silent-audio input for every segment without audio.
@@ -1727,17 +1857,26 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
   const transition = effects.transition || null;
   const fadeEdges = !!effects.fadeEdges;
 
-  // A transition overlaps the end of one segment with the start of the next.
-  // Keep it under half the shortest segment so two transitions never overlap.
-  let T = 0;
-  if (transition && segments.length > 1) {
-    const shortest = Math.min(...segments.map((s) => s.duration));
-    T = Math.min(transition.duration, shortest * 0.45);
-    if (T < 0.1) T = 0;
-  }
+  // joins[k] = transition length between segments[k-1] and segments[k]
+  // (0 = straight cut), as chosen on each piece. A transition overlaps the
+  // end of one segment with the start of the next: keep it under half of
+  // both, so two transitions never overlap.
+  const report = { requested: 0, applied: 0, shortened: 0, skipped: 0, minUsed: Infinity };
+  const joins = segments.map((seg, k) => {
+    if (k === 0 || !transition || !seg.transOn) return 0;
+    report.requested++;
+    const want = seg.transDur > 0 ? seg.transDur : transition.duration;
+    let T = Math.min(want, 0.45 * Math.min(segments[k - 1].duration, seg.duration));
+    if (T < 0.1) { report.skipped++; return 0; }
+    if (T < want - 0.05) report.shortened++;
+    report.applied++;
+    report.minUsed = Math.min(report.minUsed, T);
+    return T;
+  });
+  const anyJoin = joins.some((t) => t > 0);
   // xfade offsets and the final fade-out are computed from the nominal
   // durations, so each segment must last exactly that long.
-  const exact = T > 0 || fadeEdges;
+  const exact = anyJoin || fadeEdges;
 
   const filters = [];
   segments.forEach((seg, idx) => {
@@ -1747,10 +1886,16 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
     const square = seg.sar && Math.abs(seg.sar - 1) > 0.001 ? "scale=w=trunc(iw*sar/2)*2:h=ih,setsar=1," : "";
     let v = `[${seg.vIndex}:v]${square}scale=${canvasW}:${canvasH}:force_original_aspect_ratio=decrease,` +
       `pad=${canvasW}:${canvasH}:-1:-1:color=black,setsar=1,fps=${fps},format=yuv420p`;
+    // One shared time base: xfade refuses to join a straight-cut (concat)
+    // result, which is in microseconds, with a piece still in 1/fps.
+    const tb = anyJoin ? ",settb=AVTB" : "";
     let a = `[${seg.aIndex}:a]aformat=sample_rates=44100:channel_layouts=stereo`;
     if (exact) {
       // Pad a stream that ends early (repeat last frame / silence), then cut.
       v += `,tpad=stop_mode=clone:stop_duration=1,trim=duration=${d},setpts=PTS-STARTPTS`;
+    }
+    v += tb;
+    if (exact) {
       a += `,apad=whole_dur=${d},atrim=duration=${d},asetpts=PTS-STARTPTS`;
     }
     filters.push(`${v}[v${idx}]`);
@@ -1758,13 +1903,20 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
   });
 
   let vOut, aOut, total;
-  if (T > 0) {
+  if (anyJoin) {
+    // Joined one by one: xfade/acrossfade where a transition is wanted,
+    // a plain two-input concat where it isn't.
     let vPrev = "v0", aPrev = "a0";
     total = segments[0].duration;
     for (let k = 1; k < segments.length; k++) {
-      const offset = (total - T).toFixed(3);
-      filters.push(`[${vPrev}][v${k}]xfade=transition=${transition.type}:duration=${T.toFixed(3)}:offset=${offset}[vx${k}]`);
-      filters.push(`[${aPrev}][a${k}]acrossfade=d=${T.toFixed(3)}:c1=tri:c2=tri[ax${k}]`);
+      const T = joins[k];
+      if (T > 0) {
+        const offset = (total - T).toFixed(3);
+        filters.push(`[${vPrev}][v${k}]xfade=transition=${transition.type}:duration=${T.toFixed(3)}:offset=${offset}[vx${k}]`);
+        filters.push(`[${aPrev}][a${k}]acrossfade=d=${T.toFixed(3)}:c1=tri:c2=tri[ax${k}]`);
+      } else {
+        filters.push(`[${vPrev}][${aPrev}][v${k}][a${k}]concat=n=2:v=1:a=1[vx${k}][ax${k}]`);
+      }
       vPrev = `vx${k}`;
       aPrev = `ax${k}`;
       total += segments[k].duration - T;
@@ -1801,7 +1953,7 @@ async function reencodeConcat(segs, out, cover, effects = {}) {
   if (!(await fileExists(out))) {
     throw new Error("FFmpeg non è riuscito a unire i video.");
   }
-  return T;
+  return report;
 }
 
 // --- Result preview + save ---------------------------------------------------
@@ -2014,6 +2166,7 @@ mergeBtn.addEventListener("click", async () => {
         name: fileNames.get(it.file),
         width: info.width, height: info.height, fps: info.fps,
         dispW: info.dispW, dispH: info.dispH, sar: info.sar,
+        transOn: it.transOn !== false, transDur: it.transDur,
         hasAudio: info.hasAudio,
         duration: Math.max(end - start, 0.05),
         start,
@@ -2022,14 +2175,16 @@ mergeBtn.addEventListener("click", async () => {
     });
     const anyTrim = segs.some((s) => s.trimmed);
     const effects = currentEffects();
-    const wantsEffects = !!effects.transition || effects.fadeEdges;
+    const wantsJoins = !!effects.transition &&
+      items.some((it, i) => (i > 0 || coverName) && it.transOn !== false);
+    const wantsEffects = wantsJoins || effects.fadeEdges;
 
     setStatus("Unione in corso… non chiudere questa scheda (puoi usarne altre: " +
       "la percentuale si vede anche nel titolo della scheda).", "busy");
-    let usedTransition = 0;
+    let tr = null;
     if (coverName || anyTrim || wantsEffects) {
       // Covers, cuts, transitions and fades all need the re-encode path.
-      usedTransition = await reencodeConcat(segs, "out.mp4",
+      tr = await reencodeConcat(segs, "out.mp4",
         coverName ? { name: coverName, duration: coverDuration() } : null, effects);
     } else {
       const infos = items.map((it) => fileInfos.get(it.file));
@@ -2045,10 +2200,14 @@ mergeBtn.addEventListener("click", async () => {
     const took = jobEnd("done");
     showPreview(blob, "video-unito");
     let note = "";
-    if (effects.transition && usedTransition === 0) {
-      note = " Transizioni non applicate: alcuni spezzoni sono troppo corti.";
-    } else if (effects.transition && usedTransition < effects.transition.duration - 0.05) {
-      note = ` Transizioni accorciate a ${usedTransition.toFixed(1).replace(".", ",")} s per lo spezzone più corto.`;
+    if (tr && tr.requested > 0) {
+      const n = (k, one, many) => (k === 1 ? one : `${k} ${many}`);
+      if (tr.applied === 0) {
+        note = " Transizioni non applicate: gli spezzoni sono troppo corti.";
+      } else {
+        if (tr.skipped > 0) note += ` ${n(tr.skipped, "Una transizione non è stata applicata", "transizioni non applicate")}: spezzoni troppo corti.`;
+        if (tr.shortened > 0) note += ` Transizioni accorciate a ${tr.minUsed.toFixed(1).replace(".", ",")} s per lo spezzone più corto.`;
+      }
     }
     setStatus(`✓ Video pronto in ${formatDuration(took) || "0:01"} (${formatSize(blob.size)}): ` +
       `guarda l'anteprima e salva.${note}`, "success");
