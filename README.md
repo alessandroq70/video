@@ -30,6 +30,10 @@ grazie a **[ffmpeg.wasm](https://ffmpegwasm.netlify.app/)**.
   incrociata, dissolvenza al nero o al bianco, scorrimento, tendina, cerchio,
   zoom — con durata regolabile; l'audio sfuma insieme al video. Se un clip è
   troppo corto, la transizione viene accorciata automaticamente.
+  **Pezzo per pezzo:** scelto il tipo di transizione, ogni pezzo nell'elenco
+  mostra la casella **"↕ Transizione con il pezzo sopra"** e la sua **durata**
+  (vuota = durata predefinita). Scorciatoie: *Tra tutti i pezzi*, *Solo tra
+  video diversi* (es. solo nel passaggio da un FILM all'altro), *Nessuno*.
 - **Apertura e chiusura dal nero**: il filmato parte dal nero e finisce al
   nero, con audio in dissolvenza — l'effetto classico da proiezione.
 - **Unione intelligente:**
