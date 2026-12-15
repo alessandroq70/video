@@ -19,6 +19,11 @@ grazie a **[ffmpeg.wasm](https://ffmpegwasm.netlify.app/)**.
   e premi *"Usa il punto attuale"*): il video viene **diviso in due parti**.
   Ogni parte può essere ritagliata di nuovo, riordinata, unita alle altre o
   **salvata da sola** col pulsante 💾.
+- **Tieni solo alcuni pezzi (📋):** nella stessa finestra delle forbici puoi
+  incollare l'elenco dei pezzi da tenere, con i tempi dall'inizio del video
+  originale (es. `0:00-0:41, 0:46-0:53, 1:42-2:05, 2:30-fine`; si possono usare
+  anche i decimi, es. `0:41.5`). Il video viene sostituito da quei pezzi,
+  nell'ordine scritto, e il resto viene tolto.
 - **Copertina** opzionale: un'immagine mostrata per N secondi all'inizio del
   video finale.
 - **Transizioni** tra un clip e l'altro (copertina compresa): dissolvenza
